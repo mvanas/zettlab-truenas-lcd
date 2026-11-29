@@ -28,7 +28,7 @@ CFG = {
     "cpu_warn": 85, "cpu_crit": 95,
     "nvme_warn": 60, "nvme_crit": 70,
     "hdd_warn": 47, "hdd_crit": 55,
-    "pool_warn_pct": 75, "pool_crit_pct": 90,
+    "pool_warn_pct": 75, "pool_crit_pct": 90, "scrub_warn_days": 35,
     "nvme_wear_warn": 80, "nvme_wear_crit": 90,
     "fan_min_rpm": 200, "fans_ignore": "",
     "interval": 10, "smart_every": 30, "pool_cache": 60,
@@ -223,23 +223,63 @@ def speed_label(ports):
 
 
 _pc = [0, []]
+POOL_STATES = ("ONLINE", "DEGRADED", "FAULTED", "OFFLINE", "UNAVAIL", "REMOVED")
+
+
+def pool_status(name):
+    """Device/data errors and scrub state from `zpool status <pool>`."""
+    info = dict(errors="", scrub_days=None, scrubbing=False, resilver=False)
+    try:
+        o = subprocess.run(["zpool", "status", name], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return info
+    bad = []
+    for line in o.splitlines():
+        p = line.split()
+        if len(p) >= 5 and p[1] in POOL_STATES and any(x != "0" for x in p[2:5]):
+            bad.append(p[0])
+    if bad:
+        info["errors"] = f"{len(bad)} device(s) with read/write/checksum errors"
+    m = re.search(r"^\s*errors:\s*(.+)$", o, re.M)
+    if m and "No known data errors" not in m.group(1):
+        info["errors"] = "data errors reported"
+    m = re.search(r"^\s*scan:\s*(.+)$", o, re.M)
+    scan = m.group(1) if m else ""
+    info["scrubbing"] = "scrub in progress" in scan
+    info["resilver"] = "resilver in progress" in scan
+    m = re.search(r"scrub repaired .* on (.+?)\s*$", scan)
+    if m:
+        try:
+            info["scrub_days"] = (time.time() - time.mktime(time.strptime(m.group(1), "%a %b %d %H:%M:%S %Y"))) / 86400
+        except ValueError:
+            info["scrub_days"] = 0.0
+    return info
 
 
 def pools():
-    """[(name, alloc, size, health)], boot-pool excluded."""
+    """[dict(name, used, avail, size, health, ...)] using ZFS accounting (same numbers as the web UI)."""
     if time.time() - _pc[0] < CFG["pool_cache"]:
         return _pc[1]
     res = []
     try:
-        o = subprocess.run(["zpool", "list", "-Hp", "-o", "name,size,alloc,health"],
+        health = {}
+        o = subprocess.run(["zpool", "list", "-H", "-o", "name,health"],
                            capture_output=True, text=True, timeout=10).stdout
         for line in o.splitlines():
-            n, size, alloc, health = line.split()
-            if n != "boot-pool":
-                res.append((n, int(alloc), int(size), health))
+            n, h = line.split()[:2]
+            health[n] = h
+        o = subprocess.run(["zfs", "list", "-Hp", "-d", "0", "-o", "name,used,avail"],
+                           capture_output=True, text=True, timeout=10).stdout
+        for line in o.splitlines():
+            n, used, avail = line.split()[:3]
+            if n in health and n != "boot-pool":
+                used, avail = int(used), int(avail)
+                p = dict(name=n, used=used, avail=avail, size=used + avail, health=health[n])
+                p.update(pool_status(n))
+                res.append(p)
     except Exception:
         return _pc[1]
-    _pc[0], _pc[1] = time.time(), sorted(res)
+    _pc[0], _pc[1] = time.time(), sorted(res, key=lambda x: x["name"])
     return _pc[1]
 
 
@@ -391,15 +431,26 @@ def collect_issues(st):
     out = []
     for name, rpm, pwm in st["fans"]:
         out.append((2, "FAN", f"Fan {name} stopped", f"{rpm or 0} rpm, PWM {pwm}"))
-    for name, used, size, health in st["pools"]:
-        pct = 100.0 * used / size if size else 0
-        free = human(size - used) + " free"
+    for p in st["pools"]:
+        name, health = p["name"], p["health"]
+        pct = 100.0 * p["used"] / p["size"] if p["size"] else 0
+        free = human(p["avail"]) + " free"
         if health != "ONLINE":
             out.append((2, "POOL", f"{name} {health}", f"{pct:.0f}% used, {free}"))
         elif pct >= CFG["pool_crit_pct"]:
             out.append((2, "POOL", f"{name} {pct:.0f}% full", free))
         elif pct >= CFG["pool_warn_pct"]:
             out.append((1, "POOL", f"{name} {pct:.0f}% full", free))
+        if p["errors"]:
+            out.append((1, "POOL", f"{name} reports errors", p["errors"]))
+        if p["resilver"]:
+            out.append((1, "POOL", f"{name} resilvering", "redundancy is reduced"))
+        w = CFG["scrub_warn_days"]
+        if w and not p["scrubbing"]:
+            if p["scrub_days"] is None:
+                out.append((1, "POOL", f"{name} never scrubbed", "run a scrub"))
+            elif p["scrub_days"] > w:
+                out.append((1, "POOL", f"{name} last scrub {p['scrub_days']:.0f} days ago", f"limit {w} days"))
     ct = st["cpu_t"]
     if ct is not None and ct >= CFG["cpu_warn"]:
         lim = CFG["cpu_crit"] if ct >= CFG["cpu_crit"] else CFG["cpu_warn"]
@@ -436,10 +487,17 @@ def demo_state():
         dv.update(temp=40, level=0, written=w, wear=wear)
         dr.append(dv)
     TBW.update({"1": 1200.0, "2": 1200.0})
+
+    def pool(name, used, size, health="ONLINE", **kw):
+        p = dict(name=name, used=used, avail=size - used, size=size, health=health,
+                 errors="", scrub_days=7.0, scrubbing=False, resilver=False)
+        p.update(kw)
+        return p
+
     st = dict(host="NAS-001", clock="14:32", ip="192.168.1.10",
               ports=[("eno1", True, 2500), ("eno2", True, 2500)], fans=[("D2", 0, 80)],
-              pools=[("tank", 62e11, 100e11, "ONLINE"), ("media", 81e11, 100e11, "DEGRADED"),
-                     ("apps", 45e10, 100e10, "ONLINE")],
+              pools=[pool("tank", 62e11, 100e11), pool("media", 81e11, 100e11, "DEGRADED"),
+                     pool("apps", 45e10, 100e10, scrub_days=None)],
               cpu_t=62.0, cpu=34.0, mem=(9.3, 16.0), drives=dr)
     st["issues"] = collect_issues(st)
     return st
@@ -549,23 +607,26 @@ def frame(st, page=0):
     if pl:
         slot = 328 / len(pl)
         r = int(min(38, slot / 2 - 6))
-        for i, (name, used, size, health) in enumerate(pl):
+        for i, p in enumerate(pl):
+            name, health = p["name"], p["health"]
             cx, cy = 10 + slot * (i + 0.5), 92
-            frac = used / size if size else 0
+            frac = p["used"] / p["size"] if p["size"] else 0
             col = RED if frac * 100 >= CFG["pool_crit_pct"] else \
                 AMBER if frac * 100 >= CFG["pool_warn_pct"] else GREEN
-            if health != "ONLINE":
+            if health != "ONLINE" or p["errors"]:
                 o = r + 4
                 d.arc([(cx - o) * S, (cy - o) * S, (cx + o) * S, (cy + o) * S], 0, 360,
-                      fill=RED, width=2 * S)
+                      fill=RED if health != "ONLINE" else AMBER, width=2 * S)
             box = [(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S]
             d.arc(box, 0, 360, fill=TRACK, width=7 * S)
             if frac > 0:
                 d.arc(box, -90, -90 + 360 * min(frac, 1.0), fill=col, width=7 * S)
             text(cx, cy - 9, f"{frac * 100:.0f}%", 14, WHITE, "mm")
-            text(cx, cy + 5, f"{human(size - used)} free", 7, WHITE, "mm")
+            text(cx, cy + 5, f"{human(p['avail'])} free", 7, WHITE, "mm")
             if health != "ONLINE":
                 text(cx, cy + 16, health, 6.5, RED, "mm")
+            elif p["errors"]:
+                text(cx, cy + 16, "ERRORS", 6.5, AMBER, "mm")
             else:
                 text(cx, cy + 16, name, 6.5, GREY, "mm")
 

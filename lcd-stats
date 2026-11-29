@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Zettlab front LCD dashboard (172x640 portrait panel, drawn as 640x172 landscape).
 
-Layout: header (hostname, fan alert, clock, NIC ports + speed, IP), ZFS pool dials,
-CPU/memory gradient bars, and one letter per drive along the bottom
-(A, B, ... for SATA, 0, 1, 2 ... for NVMe).
+Page 1 (always): header, ZFS pool dials with free space, CPU/memory bars, drive letters.
+Page 2+ (only when something is wrong): details screen listing every warning/failure.
+The pages alternate every `page_seconds` while there are issues.
 
 Based on lcd-stats from https://github.com/henryxwong/zettlab-ubuntu (henryxwong).
 
-Usage:  lcd-stats [--once] [--config FILE] [--png FILE] [--demo]
+Usage:  lcd-stats [--once] [--config FILE] [--png FILE [--page N]] [--demo]
   --png FILE   write a preview image instead of using the framebuffer
+  --page N     page to preview with --png (0 = standard, 1.. = details)
   --demo       use sample data (for previewing the layout)
 Send SIGHUP to reload the config file.
 """
@@ -20,19 +21,22 @@ PW, PH, STRIDE, BPP = 172, 640, 704, 4
 W, H = PH, PW                                    # logical canvas 640x172
 ROTATE = Image.ROTATE_270
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROWS = 4                                         # issues per details page
 
 CONFIG = "/etc/lcd.config"
 CFG = {
     "cpu_warn": 85, "cpu_crit": 95,
-    "nvme_warn": 60, "nvme_crit": 72,
+    "nvme_warn": 60, "nvme_crit": 70,
     "hdd_warn": 47, "hdd_crit": 55,
     "pool_warn_pct": 75, "pool_crit_pct": 90,
-    "nvme_wear_warn": 80,
+    "nvme_wear_warn": 80, "nvme_wear_crit": 90,
     "fan_min_rpm": 200, "fans_ignore": "",
-    "interval": 10, "smart_every": 90, "pool_cache": 60,
-    "route_probe": "192.168.1.10", "bond": "bond0",
+    "interval": 10, "smart_every": 30, "pool_cache": 60,
+    "page_seconds": 60, "details_enabled": 1, "always_details": 0,
+    "route_probe": "", "bond": "bond0", "nics": "",
     "supersample": 3, "font": "",
 }
+TBW = {}                                         # tbw_<nvme index> = rated TB written
 
 
 def load_config(path=None):
@@ -42,11 +46,13 @@ def load_config(path=None):
             if "=" not in line:
                 continue
             k, v = (s.strip() for s in line.split("=", 1))
-            if k in CFG:
-                try:
+            try:
+                if k.startswith("tbw_"):
+                    TBW[k[4:]] = float(v)
+                elif k in CFG:
                     CFG[k] = type(CFG[k])(v)
-                except ValueError:
-                    pass
+            except ValueError:
+                pass
     except OSError:
         pass
 
@@ -78,6 +84,10 @@ def num(s):
         return int(re.sub(r"[^\d-]", "", s.split()[0]))
     except Exception:
         return None
+
+
+def human(n):
+    return f"{n / 1e12:.1f}TB" if n >= 1e12 else f"{n / 1e9:.0f}GB" if n >= 1e9 else f"{n / 1e6:.0f}MB"
 
 
 # ---------------------------------------------------------------- sensors
@@ -125,7 +135,7 @@ def mem():
 
 
 def fan_alerts():
-    """Names of fans that are commanded to spin but report (almost) no RPM."""
+    """[(name, rpm, pwm)] for fans that are commanded to spin but report (almost) no RPM."""
     if not HW:
         return []
     ignore = {s.strip().upper() for s in CFG["fans_ignore"].split(",")}
@@ -136,24 +146,63 @@ def fan_alerts():
         pwm = read_int(f"{HW}/pwm{n}")
         rpm = read_int(f"{HW}/fan{n}_input")
         if pwm and pwm > 0 and (rpm is None or rpm < CFG["fan_min_rpm"]):
-            out.append(name)
+            out.append((name, rpm, pwm))
     return out
 
 
-def ip():
+def iface_ip(name):
+    try:
+        o = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", name],
+                           capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", o)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def udp_ip(target):
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect((CFG["route_probe"], 80))
+        s.connect((target, 80))          # no packet is sent, the kernel just picks a route
         a = s.getsockname()[0]
         s.close()
-        return a
+        return a if a != "0.0.0.0" else None
     except Exception:
-        return "-"
+        return None
+
+
+def any_ip():
+    try:
+        o = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True,
+                           text=True, timeout=5).stdout
+        for line in o.splitlines():
+            p = line.split()
+            if p[1] in ("lo",) or p[1].startswith(("docker", "br-", "veth", "kube", "cni")):
+                continue
+            return p[3].split("/")[0]
+    except Exception:
+        pass
+    return None
+
+
+_ipc = [0, "-"]
+
+
+def ip():
+    """Own IP: optional route_probe override, then the bond, then the default route, then any NIC."""
+    if time.time() - _ipc[0] < 60:
+        return _ipc[1]
+    a = (udp_ip(CFG["route_probe"]) if CFG["route_probe"] else None) or \
+        iface_ip(CFG["bond"]) or udp_ip("1.1.1.1") or any_ip() or "-"
+    _ipc[0], _ipc[1] = time.time(), a
+    return a
 
 
 def nics():
-    """[(name, link_up, speed_mbps)] for the (up to) two ports behind the bond."""
-    names = (read_str(f"/sys/class/net/{CFG['bond']}/bonding/slaves") or "").split()
+    """[(name, link_up, speed_mbps)] for the two ports (config, bond members, or first two NICs)."""
+    names = [s.strip() for s in CFG["nics"].split(",") if s.strip()]
+    if not names:
+        names = (read_str(f"/sys/class/net/{CFG['bond']}/bonding/slaves") or "").split()
     if not names:
         names = [os.path.basename(p) for p in sorted(glob.glob("/sys/class/net/*"))
                  if os.path.exists(p + "/device") and not os.path.exists(p + "/wireless")]
@@ -209,6 +258,10 @@ def discover():
 _last, _hist = {}, {}
 
 
+def new_drive(label, kind):
+    return dict(label=label, kind=kind, temp=None, level=None, issues=[], written=None, wear=None)
+
+
 def rose(label, key, val):
     """True when a counter is higher than at the previous reading."""
     prev = _hist.setdefault(label, {}).get(key)
@@ -216,31 +269,32 @@ def rose(label, key, val):
     return prev is not None and val > prev
 
 
-def temp_level(kind, t):
-    if t is None:
-        return 0
-    warn, crit = ((CFG["nvme_warn"], CFG["nvme_crit"]) if kind == "nvme"
-                  else (CFG["hdd_warn"], CFG["hdd_crit"]))
-    return 2 if t >= crit else 1 if t >= warn else 0
+def temp_limits(kind):
+    return ((CFG["nvme_warn"], CFG["nvme_crit"]) if kind == "nvme"
+            else (CFG["hdd_warn"], CFG["hdd_crit"]))
+
+
+SATA_BAD = {"5": "Reallocated sectors", "187": "Reported uncorrectable",
+            "197": "Pending sectors", "198": "Offline uncorrectable"}
 
 
 def probe(path, label, kind):
-    """Return (temp, level) with level 0 ok / 1 warning / 2 failing / None unknown."""
+    """Read SMART data; returns a drive dict with level 0 ok / 1 warning / 2 failing / None unknown."""
     try:
         r = subprocess.run(["smartctl", "-H", "-A", "-n", "standby", path],
                            capture_output=True, text=True, timeout=12)
     except Exception:
-        return _last.get(label, (None, None))
+        return _last.get(label) or new_drive(label, kind)
     out = r.stdout
     if "STANDBY" in out.upper() and "Device is in" in out:
-        return _last.get(label, (None, None))
+        return _last.get(label) or new_drive(label, kind)
 
-    temp, level, seen = None, 0, False
-    if re.search(r"self-assessment test result:\s*FAILED", out) or \
-            "SMART Health Status: FAILED" in out:
-        level = 2
-    if re.search(r"self-assessment test result:\s*PASSED", out) or \
-            "SMART Health Status: OK" in out:
+    dv = new_drive(label, kind)
+    iss = dv["issues"]
+    seen = False
+    if re.search(r"self-assessment test result:\s*FAILED", out) or "SMART Health Status: FAILED" in out:
+        iss.append((2, "SMART health FAILED", ""))
+    if re.search(r"self-assessment test result:\s*PASSED", out) or "SMART Health Status: OK" in out:
         seen = True
 
     if kind == "sata":
@@ -251,13 +305,13 @@ def probe(path, label, kind):
             a, raw = p[0], num(p[9])
             if raw is None:
                 continue
-            if a in ("194", "190") and temp is None:
-                temp = raw
-            elif a in ("5", "187", "197", "198") and raw > 0:
-                level = max(level, 2 if rose(label, a, raw) else 1)
-            elif a in ("188", "199"):
-                if rose(label, a, raw):
-                    level = max(level, 1)
+            if a in ("194", "190") and dv["temp"] is None:
+                dv["temp"] = raw
+            elif a in SATA_BAD and raw > 0:
+                up = rose(label, a, raw)
+                iss.append((2 if up else 1, f"{SATA_BAD[a]}: {raw}", "rising since last check" if up else ""))
+            elif a in ("188", "199") and rose(label, a, raw):
+                iss.append((1, ("Command timeouts" if a == "188" else "CRC errors") + " rising", f"count {raw}"))
     else:
         v = {}
         for line in out.splitlines():
@@ -266,7 +320,7 @@ def probe(path, label, kind):
                 v[k.strip()] = val.strip()
         m = re.search(r"(\d+)\s*Celsius", v.get("Temperature", ""))
         if m:
-            temp = int(m.group(1))
+            dv["temp"] = int(m.group(1))
         try:
             cw = int(v.get("Critical Warning", "0"), 0)
         except ValueError:
@@ -274,51 +328,130 @@ def probe(path, label, kind):
         spare, thr = num(v.get("Available Spare", "")), num(v.get("Available Spare Threshold", ""))
         used = num(v.get("Percentage Used", ""))
         media = num(v.get("Media and Data Integrity Errors", ""))
-        if cw & (0x01 | 0x08 | 0x10):
-            level = 2
-        elif cw & 0x04:
-            level = max(level, 2 if (spare is not None and thr is not None and spare <= thr) else 1)
-        elif cw & 0x02:
-            level = max(level, 1)
+        units = num(v.get("Data Units Written", ""))
+        if units is not None:
+            dv["written"] = units * 512000 / 1e12            # TB
+        dv["wear"] = used
+        if cw & 0x01:
+            iss.append((2, "Spare below threshold", ""))
+        if cw & 0x08:
+            iss.append((2, "Drive is read-only", ""))
+        if cw & 0x10:
+            iss.append((2, "Backup power failed", ""))
+        if cw & 0x02:
+            iss.append((1, "Temperature warning", ""))
+        if cw & 0x04:
+            bad = spare is not None and thr is not None and spare <= thr
+            iss.append((2 if bad else 1, "Reliability degraded", ""))
         if spare is not None and thr is not None:
             if spare <= thr:
-                level = 2
+                iss.append((2, f"Available spare {spare}%", f"threshold {thr}%"))
             elif spare <= thr + 10:
-                level = max(level, 1)
-        if used is not None and used >= CFG["nvme_wear_warn"]:
-            level = max(level, 1)
+                iss.append((1, f"Available spare {spare}%", f"threshold {thr}%"))
+        if used is not None:
+            wr = f"{dv['written']:.1f} TB written" if dv["written"] is not None else ""
+            if used >= CFG["nvme_wear_crit"]:
+                iss.append((2, f"Wear {used}% used", wr))
+            elif used >= CFG["nvme_wear_warn"]:
+                iss.append((1, f"Wear {used}% used", wr))
+        rating = TBW.get(label)
+        if rating and dv["written"] is not None:
+            pct = 100 * dv["written"] / rating
+            if pct >= CFG["nvme_wear_warn"]:
+                iss.append((2 if pct >= CFG["nvme_wear_crit"] else 1, f"{pct:.0f}% of rated TBW",
+                            f"{dv['written']:.0f} of {rating:g} TB"))
         if media:
-            level = max(level, 2 if rose(label, "media", media) else 1)
+            up = rose(label, "media", media)
+            iss.append((2 if up else 1, f"Media errors: {media}", "rising since last check" if up else ""))
 
-    if temp is None:
-        temp = _last.get(label, (None, None))[0]
-    level = max(level, temp_level(kind, temp))
-    if temp is None and not seen and level == 0:
-        level = None
-    _last[label] = (temp, level)
-    return temp, level
+    if dv["temp"] is None:
+        dv["temp"] = (_last.get(label) or {}).get("temp")
+    t = dv["temp"]
+    if t is not None:
+        warn, crit = temp_limits(kind)
+        if t >= crit:
+            iss.append((2, f"Temperature {t}\u00b0C", f"limit {crit}\u00b0C"))
+        elif t >= warn:
+            iss.append((1, f"Temperature {t}\u00b0C", f"limit {warn}\u00b0C"))
+    dv["level"] = max([i[0] for i in iss], default=0)
+    if t is None and not seen and not iss:
+        dv["level"] = None
+    _last[label] = dv
+    return dv
 
 
 def drives():
-    return [(label, *probe(p, label, kind), kind) for p, label, kind in discover()]
+    return [probe(p, label, kind) for p, label, kind in discover()]
 
 
 # ---------------------------------------------------------------- state
 
+def collect_issues(st):
+    """[(level, tag, title, detail)] sorted by severity."""
+    out = []
+    for name, rpm, pwm in st["fans"]:
+        out.append((2, "FAN", f"Fan {name} stopped", f"{rpm or 0} rpm, PWM {pwm}"))
+    for name, used, size, health in st["pools"]:
+        pct = 100.0 * used / size if size else 0
+        free = human(size - used) + " free"
+        if health != "ONLINE":
+            out.append((2, "POOL", f"{name} {health}", f"{pct:.0f}% used, {free}"))
+        elif pct >= CFG["pool_crit_pct"]:
+            out.append((2, "POOL", f"{name} {pct:.0f}% full", free))
+        elif pct >= CFG["pool_warn_pct"]:
+            out.append((1, "POOL", f"{name} {pct:.0f}% full", free))
+    ct = st["cpu_t"]
+    if ct is not None and ct >= CFG["cpu_warn"]:
+        lim = CFG["cpu_crit"] if ct >= CFG["cpu_crit"] else CFG["cpu_warn"]
+        out.append((2 if ct >= CFG["cpu_crit"] else 1, "CPU", f"CPU {ct:.0f}\u00b0C", f"limit {lim}\u00b0C"))
+    down = [n for n, up, _s in st["ports"] if not up]
+    for n in down:
+        out.append((2 if len(down) == len(st["ports"]) else 1, "NET", f"Port {n} link down", ""))
+    for dv in st["drives"]:
+        tag = ("DISK " if dv["kind"] == "sata" else "NVME ") + dv["label"]
+        for lvl, title, detail in dv["issues"]:
+            out.append((lvl, tag, title, detail))
+    out.sort(key=lambda x: -x[0])
+    return out
+
+
 def gather(dr):
-    return dict(host=socket.gethostname().upper(), clock=time.strftime("%H:%M"),
-                ip=ip(), ports=nics(), fans=fan_alerts(), pools=pools(),
-                cpu_t=cpu_temp(), cpu=cpu_busy(), mem=mem(), drives=dr)
+    st = dict(host=socket.gethostname().upper(), clock=time.strftime("%H:%M"),
+              ip=ip(), ports=nics(), fans=fan_alerts(), pools=pools(),
+              cpu_t=cpu_temp(), cpu=cpu_busy(), mem=mem(), drives=dr)
+    st["issues"] = collect_issues(st)
+    return st
 
 
 def demo_state():
-    return dict(host="NAS-001", clock="14:32", ip="192.168.1.10",
-                ports=[("eno1", True, 2500), ("eno2", True, 2500)], fans=["D2"],
-                pools=[("tank", 62, 100, "ONLINE"), ("media", 81, 100, "DEGRADED"),
-                       ("apps", 45, 100, "ONLINE")],
-                cpu_t=62.0, cpu=34.0, mem=(9.3, 16.0),
-                drives=[(c, 35, 1 if c == "D" else 0, "sata") for c in "ABCDEFGH"] +
-                       [(c, 40, 0, "nvme") for c in "012"])
+    dr = []
+    for c in "ABCDEFGH":
+        dv = new_drive(c, "sata")
+        dv.update(temp=35, level=0)
+        if c == "D":
+            dv.update(temp=47, level=1, issues=[(1, "Reallocated sectors: 8", "rising since last check")])
+        dr.append(dv)
+    for c, w, wear in (("0", 9.4, 14), ("1", 12.0, 0), ("2", 7.0, 0)):
+        dv = new_drive(c, "nvme")
+        dv.update(temp=40, level=0, written=w, wear=wear)
+        dr.append(dv)
+    TBW.update({"1": 1200.0, "2": 1200.0})
+    st = dict(host="NAS-001", clock="14:32", ip="192.168.1.10",
+              ports=[("eno1", True, 2500), ("eno2", True, 2500)], fans=[("D2", 0, 80)],
+              pools=[("tank", 62e11, 100e11, "ONLINE"), ("media", 81e11, 100e11, "DEGRADED"),
+                     ("apps", 45e10, 100e10, "ONLINE")],
+              cpu_t=62.0, cpu=34.0, mem=(9.3, 16.0), drives=dr)
+    st["issues"] = collect_issues(st)
+    return st
+
+
+def page_count(st):
+    if not CFG["details_enabled"]:
+        return 1
+    n = len(st["issues"])
+    if n:
+        return 1 + math.ceil(n / ROWS)
+    return 2 if CFG["always_details"] else 1
 
 
 # ---------------------------------------------------------------- drawing
@@ -330,9 +463,8 @@ def font(size):
     key = (size, CFG["supersample"])
     if key not in _fonts:
         px = max(1, int(size * CFG["supersample"]))
-        cands = [CFG["font"], os.path.join(HERE, "fonts", "Inter-Bold.otf"),
-                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
-        for c in cands:
+        for c in (CFG["font"], os.path.join(HERE, "fonts", "Inter-Bold.otf"),
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
             try:
                 if c:
                     _fonts[key] = ImageFont.truetype(c, px)
@@ -353,7 +485,7 @@ def grad(t):
     return lerp(GREEN, YELLOW, t / 0.5) if t < 0.5 else lerp(YELLOW, RED, (t - 0.5) / 0.5)
 
 
-def frame(st):
+def frame(st, page=0):
     S = CFG["supersample"]
     img = Image.new("RGB", (W * S, H * S), BG)
     d = ImageDraw.Draw(img)
@@ -380,13 +512,13 @@ def frame(st):
         ImageDraw.Draw(mask).rounded_rectangle([0, 0, fw, h * S - 1], radius=h * S // 2, fill=255)
         img.paste(strip, (x0 * S, y * S), mask)
 
-    # ---- header
+    # ---- header (all pages)
     card((6, 4, 634, 34))
     d.ellipse([16 * S, 16 * S, 22 * S, 22 * S], fill=GREEN)
     text(30, 19, st["host"], 14)
     if st["fans"]:
         x0 = 30 + tw(st["host"], 14) + 14
-        label = "FAN " + "+".join(st["fans"])
+        label = "FAN " + "+".join(f[0] for f in st["fans"])
         x1 = x0 + 34 + tw(label, 9)
         d.rounded_rectangle([x0 * S, 10 * S, (x1 - 10) * S, 28 * S], radius=9 * S, outline=RED, width=S)
         fx = x0 + 11
@@ -407,31 +539,35 @@ def frame(st):
     degraded = any(not up for _, up, _s in st["ports"])
     text(x - 2, 19, speed_label(st["ports"]), 9, AMBER if degraded else GREY, "rm")
 
+    if page > 0:
+        return details_page(st, page, img, d, card, text, tw, S)
+
     # ---- pools
     card((6, 38, 340, 136))
     text(16, 48, "POOLS", 9, GREY)
     pl = st["pools"][:4]
     if pl:
         slot = 328 / len(pl)
-        r = int(min(36, slot / 2 - 8))
+        r = int(min(38, slot / 2 - 6))
         for i, (name, used, size, health) in enumerate(pl):
             cx, cy = 10 + slot * (i + 0.5), 92
             frac = used / size if size else 0
             col = RED if frac * 100 >= CFG["pool_crit_pct"] else \
                 AMBER if frac * 100 >= CFG["pool_warn_pct"] else GREEN
             if health != "ONLINE":
-                o = r + 5
+                o = r + 4
                 d.arc([(cx - o) * S, (cy - o) * S, (cx + o) * S, (cy + o) * S], 0, 360,
                       fill=RED, width=2 * S)
             box = [(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S]
-            d.arc(box, 0, 360, fill=TRACK, width=8 * S)
+            d.arc(box, 0, 360, fill=TRACK, width=7 * S)
             if frac > 0:
-                d.arc(box, -90, -90 + 360 * min(frac, 1.0), fill=col, width=8 * S)
-            text(cx, cy - 3, f"{frac * 100:.0f}%", 15, WHITE, "mm")
+                d.arc(box, -90, -90 + 360 * min(frac, 1.0), fill=col, width=7 * S)
+            text(cx, cy - 9, f"{frac * 100:.0f}%", 14, WHITE, "mm")
+            text(cx, cy + 5, f"{human(size - used)} free", 7, WHITE, "mm")
             if health != "ONLINE":
-                text(cx, cy + 12, health, 7, RED, "mm")
+                text(cx, cy + 16, health, 6.5, RED, "mm")
             else:
-                text(cx, cy + 12, name, 8, GREY, "mm")
+                text(cx, cy + 16, name, 6.5, GREY, "mm")
 
     # ---- cpu / memory
     card((346, 38, 634, 136))
@@ -452,18 +588,52 @@ def frame(st):
     card((6, 140, 634, 168))
     text(16, 154, "DISKS", 8, GREY)
     dr = st["drives"]
-    n = len(dr) + (1 if any(k == "nvme" for *_, k in dr) and any(k == "sata" for *_, k in dr) else 0)
+    n = len(dr) + (1 if any(k["kind"] == "nvme" for k in dr) and any(k["kind"] == "sata" for k in dr) else 0)
     step = min(42.0, 520.0 / max(1, n))
     x = 90.0 + step / 2 - 10
     prev = None
-    for label, temp, level, kind in dr:
-        if prev == "sata" and kind == "nvme":
-            d.line([x * S - step * S / 2 + step * S / 4, 146 * S, x * S - step * S / 2 + step * S / 4, 162 * S],
-                   fill=TRACK, width=2 * S)
+    for dv in dr:
+        if prev == "sata" and dv["kind"] == "nvme":
+            lx = x - step / 4
+            d.line([lx * S, 146 * S, lx * S, 162 * S], fill=TRACK, width=2 * S)
             x += step / 2
-        text(x, 154, label, 16, LEVEL_COL.get(level, GREY), "mm")
+        text(x, 154, dv["label"], 16, LEVEL_COL.get(dv["level"], GREY), "mm")
         x += step
-        prev = kind
+        prev = dv["kind"]
+    return img.resize((W, H), Image.LANCZOS)
+
+
+def details_page(st, page, img, d, card, text, tw, S):
+    issues = st["issues"]
+    pages = max(1, math.ceil(len(issues) / ROWS))
+    worst = max([i[0] for i in issues], default=0)
+    card((6, 38, 634, 168), out=LEVEL_COL[worst] if issues else EDGE)
+    if issues:
+        text(18, 52, "ATTENTION", 10, LEVEL_COL[worst])
+        text(98, 52, f"{len(issues)} issue" + ("s" if len(issues) != 1 else ""), 10, GREY)
+    else:
+        text(18, 52, "ALL SYSTEMS NORMAL", 10, GREEN)
+    text(622, 52, f"page {page + 1}/{pages + 1}", 8, GREY, "rm")
+    for i, (lvl, tag, title, detail) in enumerate(issues[(page - 1) * ROWS: page * ROWS]):
+        y = 72 + i * 19
+        c = LEVEL_COL[lvl]
+        d.ellipse([18 * S, (y - 4) * S, 26 * S, (y + 4) * S], fill=c)
+        text(36, y, tag, 9, c)
+        text(110, y, title, 10, WHITE)
+        text(622, y, detail, 8, GREY, "rm")
+    ssd = [k for k in st["drives"] if k["kind"] == "nvme" and k["written"] is not None]
+    if ssd:
+        d.line([18 * S, 150 * S, 622 * S, 150 * S], fill=TRACK, width=S)
+        x = 18.0
+        text(x, 159, "SSD", 8, GREY)
+        x += 34
+        for k in ssd:
+            rating = TBW.get(k["label"])
+            s = f"NVMe {k['label']}: {k['written']:.1f}" + (f" of {rating:g} TB" if rating else " TB")
+            if k["wear"] is not None:
+                s += f"  {k['wear']}% worn"
+            text(x, 159, s, 8, WHITE)
+            x += tw(s, 8) + 20
     return img.resize((W, H), Image.LANCZOS)
 
 
@@ -481,6 +651,7 @@ def main():
     args = sys.argv[1:]
     cfg = args[args.index("--config") + 1] if "--config" in args else None
     png = args[args.index("--png") + 1] if "--png" in args else None
+    force = int(args[args.index("--page") + 1]) if "--page" in args else None
     load_config(cfg)
     signal.signal(signal.SIGHUP, lambda *_: load_config(cfg))
     demo, once = "--demo" in args, "--once" in args or png
@@ -491,7 +662,10 @@ def main():
         try:
             if not demo and tick and tick % CFG["smart_every"] == 0:
                 dr = drives()
-            img = frame(demo_state() if demo else gather(dr))
+            st = demo_state() if demo else gather(dr)
+            n = page_count(st)
+            page = force if force is not None else int(time.time() // CFG["page_seconds"]) % n
+            img = frame(st, min(page, n - 1) if force is None else page)
             if png:
                 img.resize((W * 3, H * 3), Image.LANCZOS).save(png)
             else:

@@ -6,12 +6,28 @@ A reworked version of the `lcd-stats` script from [henryxwong/zettlab-ubuntu](ht
 
 ## Layout
 
-The screen is drawn as a 640x172 landscape canvas and rotated for the panel.
+The screen is drawn as a 640x172 landscape canvas and rotated for the panel. There are two kinds of screens.
+
+### Standard screen (always available)
 
 - **Header:** hostname, a red fan pill (for example `FAN D2`) that only appears when a fan has a problem, the clock, the link speed, two small port icons (green = link up, red = down) and the main IP address.
-- **Pools:** one dial per ZFS pool (up to 4, `boot-pool` is skipped) with the percentage used in the centre. The ring is green, amber from 75% and red from 90% used. If a pool is not `ONLINE`, a red outer ring appears and the health state (for example `DEGRADED`) replaces the pool name.
+- **Pools:** one dial per ZFS pool (up to 4, `boot-pool` is skipped) with the percentage used in the centre and the free space (TB, GB or MB) and the pool name below it. The ring is green, amber from 75% and red from 90% used. If a pool is not `ONLINE`, a red outer ring appears and the health state (for example `DEGRADED`) replaces the pool name.
 - **CPU and memory:** two horizontal bars that fade from green through yellow to red as they fill. The CPU temperature sits next to the label.
 - **Disks:** one letter per drive along the bottom: `A`, `B`, ... for SATA disks (`sda`, `sdb`, ...) and `0`, `1`, `2` for NVMe drives. Green means healthy, amber means a warning, red means failing, grey means unknown (for example a sleeping disk that has not been read yet).
+
+### Details screen (only when something is wrong)
+
+When there is at least one warning or failure, the display alternates between the standard screen and a details screen. Each stays for `page_seconds` (60 s by default). The details screen lists every issue with a coloured dot, a tag (`FAN`, `POOL`, `CPU`, `NET`, `DISK D`, `NVME 1`), the problem and the specifics. Four issues fit on a page; more are spread over several pages, most severe first. CPU and memory usage are not shown here. When all issues are gone, the display stays on the standard screen.
+
+At the bottom of the details screen a line shows the written data and wear of every NVMe drive, for example `NVMe 1: 12.0 of 1200 TB  0% worn`. Set `always_details=1` to show this screen all the time.
+
+These conditions raise an issue:
+
+- a fan that is commanded to spin but reports almost no RPM,
+- a pool that is not `ONLINE`, or is above the usage warning or critical level,
+- CPU temperature above `cpu_warn` or `cpu_crit`,
+- a network port with no link,
+- any drive check in the table below.
 
 ### When a drive letter changes colour
 
@@ -25,21 +41,23 @@ The letter shows the worst of the checks below.
 | SATA command timeout and CRC errors (188, 199) | value increased since the previous reading | - |
 | NVMe critical warning | temperature or reliability warning while spare is above its threshold | spare below threshold, read-only mode or backup failure |
 | NVMe available spare | within 10 points of its threshold | at or below its threshold |
-| NVMe percentage used | at or above `nvme_wear_warn` | - |
+| NVMe percentage used | at or above `nvme_wear_warn` (80) | at or above `nvme_wear_crit` (90) |
+| NVMe written data against the rated TBW (`tbw_N` set) | at or above `nvme_wear_warn` percent of the rating | at or above `nvme_wear_crit` percent |
 | NVMe media and data integrity errors | value above 0 | value increased since the previous reading |
 
-"Increased" means higher than at the previous SMART reading since the script started, so a counter that was already non-zero at startup shows amber first.
+"Increased" means higher than at the previous SMART reading since the script started, so a counter that was already non-zero at startup shows amber first. Unsafe shutdowns and power cycle counts are not used for alerts.
 
 Pool errors per disk are not shown. TrueNAS lists pool members by partition ID, which cannot be mapped to `sda`/`nvme0` reliably, so pool health is shown on the pool dial instead.
 
 ## Changes compared to the original
 
-- **New layout** as described above (dials, bars, drive letters, network and fan status).
+- **New layout** as described above (dials with free space, bars, drive letters, network and fan status) and a **details screen** that alternates with it when something is wrong.
 - **Disk usage per ZFS pool.** The original adds up all mounted filesystems, which on TrueNAS counts the free space of every dataset again and gives wildly wrong totals. This version reads `zpool list`, so each pool has its own dial and health state.
-- **SMART based drive status** for SATA and NVMe, not only temperature.
-- **Network status** for the two onboard ports. The ports are read from the bond (`bond0` by default) and fall back to the first two physical interfaces.
+- **SMART based drive status** for SATA and NVMe, not only temperature, plus **SSD wear and TBW** for NVMe drives.
+- **Network status** for the two onboard ports. The ports come from `nics` in the config, otherwise from the bond (`bond0` by default), otherwise the first two physical interfaces.
+- **IP detection** without configuration: the address on the bond, else the address on the default route, else the first non-virtual interface. `route_probe` is only an optional override.
 - **Thresholds in a config file** (`/etc/lcd.config` or any path with `--config`).
-- **Lower refresh rate** to reduce load on the NAS: redraw every 10 s, SMART data every 15 minutes, pool usage cached for 60 s.
+- **Lower refresh rate** to reduce load on the NAS: redraw every 10 s, SMART data every 5 minutes, pool usage cached for 60 s.
 - **Fonts and paths** are relative to the script folder, so the whole thing can live on a pool. Inter is used if present in `fonts/Inter-Bold.otf`, otherwise DejaVu Sans Bold.
 
 ## Install (keep it on a pool so it survives TrueNAS upgrades)
@@ -70,21 +88,26 @@ The `python3.13-venv` package from `apt` is removed by an upgrade, but the venv 
 
 ## Configuration
 
-Thresholds are read from a simple `key=value` file. The default location is `/etc/lcd.config`, but TrueNAS wipes `/etc` on upgrades, so keep the file on the pool and pass it with `--config`. Missing keys or a missing file fall back to the defaults below. Edit the file and send `SIGHUP` (`pkill -HUP -f lcd-stats`) to reload it without restarting.
+Settings are read from a simple `key=value` file. The default location is `/etc/lcd.config`, but TrueNAS wipes `/etc` on upgrades, so keep the file on the pool and pass it with `--config`. Missing keys or a missing file fall back to the defaults below. Edit the file and send `SIGHUP` (`pkill -HUP -f lcd-stats`) to reload it without restarting.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `cpu_warn`, `cpu_crit` | 85, 95 | CPU temperature (C) for amber and red |
-| `nvme_warn`, `nvme_crit` | 60, 72 | NVMe temperature (C) |
+| `nvme_warn`, `nvme_crit` | 60, 70 | NVMe temperature (C) |
 | `hdd_warn`, `hdd_crit` | 47, 55 | SATA disk temperature (C) |
 | `pool_warn_pct`, `pool_crit_pct` | 75, 90 | Pool usage (%) for amber and red |
-| `nvme_wear_warn` | 80 | NVMe percentage used for amber |
+| `nvme_wear_warn`, `nvme_wear_crit` | 80, 90 | NVMe Percentage Used (and percent of rated TBW) for amber and red |
+| `tbw_N` | not set | Rated TB written for NVMe drive N (`tbw_1=1200` for `nvme1n1`). Optional |
 | `fan_min_rpm` | 200 | A fan that is commanded to spin below this RPM raises the fan alert |
 | `fans_ignore` | empty | Comma separated fan names to ignore (`D1`, `D2`, `CPU`) |
 | `interval` | 10 | Seconds between redraws |
-| `smart_every` | 90 | Redraws between SMART reads (90 x 10 s = 15 min) |
-| `route_probe` | 192.168.1.10 | Address used to find the local IP; change it if your network uses another range |
-| `bond` | bond0 | Bond interface whose member ports are shown |
+| `smart_every` | 30 | Redraws between SMART reads (30 x 10 s = 5 min) |
+| `page_seconds` | 60 | Seconds each screen stays while the details screen is active |
+| `details_enabled` | 1 | Set to 0 to disable the details screen |
+| `always_details` | 0 | Set to 1 to show the details screen even when nothing is wrong |
+| `route_probe` | empty | Optional address used to find the local IP; normally not needed |
+| `bond` | bond0 | Bond interface whose address and member ports are used |
+| `nics` | empty | Optional comma separated names of the two ports, for example `eno1,eno2` |
 | `font` | empty | Optional path to a TTF/OTF font |
 
 ## Start at boot
@@ -110,18 +133,20 @@ pkill -f lcd-stats
 ## Preview without the LCD
 
 ```
-./venv/bin/python lcd-stats --demo --png /tmp/preview.png
+./venv/bin/python lcd-stats --demo --png /tmp/standard.png --page 0
+./venv/bin/python lcd-stats --demo --png /tmp/details.png --page 1
 ```
 
-`--demo` uses sample data and `--png` writes an image instead of drawing on the framebuffer.
+`--demo` uses sample data, `--png` writes an image instead of drawing on the framebuffer and `--page` selects the standard (0) or details (1) screen.
 
 ## Requirements and notes
 
 - The LCD must not be disabled on the kernel command line (`video=eDP-1:d` must not be present).
 - Run it as root. `smartctl` and `zpool` are part of TrueNAS, and SMART is read with `-n standby`, so sleeping disks are not woken up.
 - Drives are discovered automatically (`sd*` and `nvme*`). The letters are spaced out to fit, but the row is designed for about 12 to 16 drives.
+- NVMe written data is calculated from "Data Units Written" (1 unit = 512,000 bytes). SATA SSD write counters are not read, because the attribute differs per vendor.
 - The fan alert uses the first hwmon device with `fan1_input` and `pwm1`. A fan only counts as faulty when it is commanded to spin and reports almost no RPM.
-- Pool sizes come from `zpool list` (binary units), so percentages can differ slightly from the TrueNAS UI.
+- Pool sizes come from `zpool list` and are shown in decimal units (TB, GB, MB), so they can look about 10% higher than the TiB values in the TrueNAS UI.
 
 ## License
 

@@ -11,7 +11,7 @@ The screen is drawn as a 640x172 landscape canvas and rotated for the panel. The
 ### Standard screen (always available)
 
 - **Header:** hostname, a red fan pill (for example `FAN D2`) that only appears when a fan has a problem, the clock, the link speed, two small port icons (green = link up, red = down) and the main IP address.
-- **Pools:** one dial per ZFS pool (up to 4, `boot-pool` is skipped) with the percentage used in the centre and the free space (TB, GB or MB) and the pool name below it. The ring is green, amber from 75% and red from 90% used. If a pool is not `ONLINE`, a red outer ring appears and the health state (for example `DEGRADED`) replaces the pool name.
+- **Pools:** one dial per ZFS pool (up to 4, `boot-pool` is skipped) with the percentage used in the centre and the free space (TB, GB or MB) and the pool name below it. The ring is green, amber from 75% and red from 90% used. If a pool is not `ONLINE`, a red outer ring appears and the health state (for example `DEGRADED`) replaces the pool name. If a pool is `ONLINE` but `zpool status` reports device or data errors, the outer ring is amber and the label reads `ERRORS`.
 - **CPU and memory:** two horizontal bars that fade from green through yellow to red as they fill. The CPU temperature sits next to the label.
 - **Disks:** one letter per drive along the bottom: `A`, `B`, ... for SATA disks (`sda`, `sdb`, ...) and `0`, `1`, `2` for NVMe drives. Green means healthy, amber means a warning, red means failing, grey means unknown (for example a sleeping disk that has not been read yet).
 
@@ -25,6 +25,8 @@ These conditions raise an issue:
 
 - a fan that is commanded to spin but reports almost no RPM,
 - a pool that is not `ONLINE`, or is above the usage warning or critical level,
+- a pool that reports device or data errors, or is resilvering,
+- a pool that was never scrubbed, or whose last scrub is older than `scrub_warn_days` (a scrub in progress is not flagged),
 - CPU temperature above `cpu_warn` or `cpu_crit`,
 - a network port with no link,
 - any drive check in the table below.
@@ -47,12 +49,12 @@ The letter shows the worst of the checks below.
 
 "Increased" means higher than at the previous SMART reading since the script started, so a counter that was already non-zero at startup shows amber first. Unsafe shutdowns and power cycle counts are not used for alerts.
 
-Pool errors per disk are not shown. TrueNAS lists pool members by partition ID, which cannot be mapped to `sda`/`nvme0` reliably, so pool health is shown on the pool dial instead.
+Pool errors per disk are not mapped to drive letters. TrueNAS lists pool members by partition ID, which cannot be mapped to `sda`/`nvme0` reliably, so pool problems are shown on the pool dial and in the details screen instead.
 
 ## Changes compared to the original
 
 - **New layout** as described above (dials with free space, bars, drive letters, network and fan status) and a **details screen** that alternates with it when something is wrong.
-- **Disk usage per ZFS pool.** The original adds up all mounted filesystems, which on TrueNAS counts the free space of every dataset again and gives wildly wrong totals. This version reads `zpool list`, so each pool has its own dial and health state.
+- **Disk usage per ZFS pool.** The original adds up all mounted filesystems, which on TrueNAS counts the free space of every dataset again and gives wildly wrong totals. This version uses `zfs list` on each pool's root dataset (used and available), which is the same accounting as the TrueNAS web UI, plus `zpool list` for the health state and `zpool status` for errors and scrub age.
 - **SMART based drive status** for SATA and NVMe, not only temperature, plus **SSD wear and TBW** for NVMe drives.
 - **Network status** for the two onboard ports. The ports come from `nics` in the config, otherwise from the bond (`bond0` by default), otherwise the first two physical interfaces.
 - **IP detection** without configuration: the address on the bond, else the address on the default route, else the first non-virtual interface. `route_probe` is only an optional override.
@@ -96,6 +98,7 @@ Settings are read from a simple `key=value` file. The default location is `/etc/
 | `nvme_warn`, `nvme_crit` | 60, 70 | NVMe temperature (C) |
 | `hdd_warn`, `hdd_crit` | 47, 55 | SATA disk temperature (C) |
 | `pool_warn_pct`, `pool_crit_pct` | 75, 90 | Pool usage (%) for amber and red |
+| `scrub_warn_days` | 35 | Days since the last scrub before a pool is flagged; a pool that was never scrubbed is flagged too. 0 turns the check off |
 | `nvme_wear_warn`, `nvme_wear_crit` | 80, 90 | NVMe Percentage Used (and percent of rated TBW) for amber and red |
 | `tbw_N` | not set | Rated TB written for NVMe drive N (`tbw_1=1200` for `nvme1n1`). Optional |
 | `fan_min_rpm` | 200 | A fan that is commanded to spin below this RPM raises the fan alert |
@@ -142,11 +145,11 @@ pkill -f lcd-stats
 ## Requirements and notes
 
 - The LCD must not be disabled on the kernel command line (`video=eDP-1:d` must not be present).
-- Run it as root. `smartctl` and `zpool` are part of TrueNAS, and SMART is read with `-n standby`, so sleeping disks are not woken up.
+- Run it as root. `smartctl`, `zpool` and `zfs` are part of TrueNAS, and SMART is read with `-n standby`, so sleeping disks are not woken up.
 - Drives are discovered automatically (`sd*` and `nvme*`). The letters are spaced out to fit, but the row is designed for about 12 to 16 drives.
 - NVMe written data is calculated from "Data Units Written" (1 unit = 512,000 bytes). SATA SSD write counters are not read, because the attribute differs per vendor.
 - The fan alert uses the first hwmon device with `fan1_input` and `pwm1`. A fan only counts as faulty when it is commanded to spin and reports almost no RPM.
-- Pool sizes come from `zpool list` and are shown in decimal units (TB, GB, MB), so they can look about 10% higher than the TiB values in the TrueNAS UI.
+- Pool usage and free space follow ZFS accounting, like the TrueNAS web UI: space reserved for fully provisioned zvols counts as used even before it is written, so the dial can show a higher percentage than `zpool list`. Sizes are shown in decimal units (TB, GB, MB), so they look about 7-10% higher than the GiB/TiB values in the UI.
 
 ## License
 
